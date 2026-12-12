@@ -5,9 +5,12 @@
   const S = 1 / PLAN.PX_PER_FT;
   const { H } = PLAN;
   const $ = id => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window || params.has('touch');
+  document.body.classList.toggle('touch', isTouch);
 
   const renderer = new THREE.WebGLRenderer({ antialias: true });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setPixelRatio(Math.min(devicePixelRatio, isTouch ? 1.5 : 2));
   document.body.prepend(renderer.domElement);
 
   const scene = new THREE.Scene();
@@ -19,7 +22,7 @@
   sun.position.set(22, 60, -2);
   sun.target.position.set(16, 0, -6);
   sun.castShadow = true;
-  sun.shadow.mapSize.set(4096, 4096);
+  sun.shadow.mapSize.set(isTouch ? 2048 : 4096, isTouch ? 2048 : 4096);
   Object.assign(sun.shadow.camera, { left: -30, right: 30, top: 50, bottom: -50, near: 10, far: 130 });
   sun.shadow.bias = -0.0004;
   sun.shadow.radius = 4;
@@ -246,6 +249,8 @@
     for (const piece of overhead) piece.visible = !top;
     $('labels').hidden = !top || showSizes;
     $('marker').hidden = !top;
+    $('pad').hidden = $('run').hidden = top;
+    if (top) resetStick();
     $('top').classList.toggle('on', top);
     if (top && document.pointerLockElement) document.exitPointerLock();
   }
@@ -304,16 +309,19 @@
   }
 
   const keys = new Set();
+  const stick = { f: 0, s: 0 };
+  let running = false;
   const isDown = (...codes) => codes.some(c => keys.has(c));
 
   function step(dt) {
+    const joy = stick;
     const turn = isDown('ArrowLeft', 'KeyQ') - isDown('ArrowRight', 'KeyE');
     me.yaw += turn * 2 * dt;
-    const forward = isDown('KeyW', 'ArrowUp') - isDown('KeyS', 'ArrowDown');
-    const side = isDown('KeyD') - isDown('KeyA');
-    if (!forward && !side) return;
-    const speed = (isDown('ShiftLeft', 'ShiftRight') ? 11 : 6) * PLAN.PX_PER_FT; // ft/s
-    const len = Math.hypot(forward, side);
+    const forward = isDown('KeyW', 'ArrowUp') - isDown('KeyS', 'ArrowDown') + joy.f;
+    const side = isDown('KeyD') - isDown('KeyA') + joy.s;
+    if (Math.abs(forward) < 0.01 && Math.abs(side) < 0.01) return;
+    const speed = (isDown('ShiftLeft', 'ShiftRight') || running ? 11 : 6) * PLAN.PX_PER_FT; // ft/s
+    const len = Math.max(1, Math.hypot(forward, side)); // stick leans = slower
     const sin = Math.sin(me.yaw), cos = Math.cos(me.yaw);
     const dx = (-sin * forward + cos * side) / len * speed * dt;
     const dy = (-cos * forward - sin * side) / len * speed * dt;
@@ -344,7 +352,8 @@
   };
   const canvas = renderer.domElement;
   let dragging = false;
-  canvas.addEventListener('mousedown', () => {
+  canvas.addEventListener('mousedown', e => {
+    if (e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) return;
     dragging = true;
     $('help').hidden = true;
     if (!top) canvas.requestPointerLock();
@@ -366,7 +375,63 @@
     if (view.zoom === 1) view.x = view.z = 0;
     placeTopCamera();
   }, { passive: false });
-  $('help').addEventListener('click', () => { $('help').hidden = true; canvas.requestPointerLock(); });
+  $('help').addEventListener('click', () => { $('help').hidden = true; if (!isTouch) canvas.requestPointerLock(); });
+
+  // ---- touch: stick to walk, drag to look, drag / pinch in top view ----
+  const fingers = new Map();
+  const spread = () => { const [p, q] = [...fingers.values()]; return Math.hypot(p.x - q.x, p.y - q.y); };
+  canvas.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse') return;
+    e.preventDefault();
+    canvas.setPointerCapture(e.pointerId);
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    $('help').hidden = true;
+  });
+  canvas.addEventListener('pointermove', e => {
+    const f = fingers.get(e.pointerId);
+    if (!f || e.pointerType === 'mouse') return;
+    const dx = e.clientX - f.x, dy = e.clientY - f.y;
+    if (top) {
+      const before = fingers.size === 2 ? spread() : 0;
+      f.x = e.clientX; f.y = e.clientY;
+      if (fingers.size === 2 && before) {
+        view.zoom = Math.max(1, Math.min(6, view.zoom * spread() / before));
+        if (view.zoom === 1) view.x = view.z = 0;
+      } else {
+        const perPixel = 2 * topCamera.position.y * Math.tan(THREE.MathUtils.degToRad(topCamera.fov / 2)) / innerHeight;
+        view.x -= dx * perPixel; view.z -= dy * perPixel;
+      }
+      placeTopCamera();
+    } else {
+      f.x = e.clientX; f.y = e.clientY;
+      me.yaw -= dx * 0.005;
+      me.pitch = Math.max(-1.3, Math.min(1.3, me.pitch - dy * 0.005));
+    }
+  });
+  const lift = e => fingers.delete(e.pointerId);
+  canvas.addEventListener('pointerup', lift);
+  canvas.addEventListener('pointercancel', lift);
+
+  const pad = $('pad'), knob = $('knob');
+  let stickId = null;
+  function resetStick() { stickId = null; stick.f = stick.s = 0; knob.style.transform = ''; }
+  function moveStick(e) {
+    const r = pad.getBoundingClientRect(), R = r.width / 2;
+    let dx = e.clientX - (r.left + R), dy = e.clientY - (r.top + R);
+    const d = Math.hypot(dx, dy), max = R - 10;
+    if (d > max) { dx *= max / d; dy *= max / d; }
+    knob.style.transform = `translate(${dx}px, ${dy}px)`;
+    const dead = 0.12;
+    const mag = v => Math.abs(v) < dead ? 0 : v;
+    stick.s = mag(dx / max); stick.f = mag(-dy / max);
+  }
+  pad.addEventListener('pointerdown', e => { e.preventDefault(); stickId = e.pointerId; pad.setPointerCapture(e.pointerId); $('help').hidden = true; moveStick(e); });
+  pad.addEventListener('pointermove', e => { if (e.pointerId === stickId) moveStick(e); });
+  for (const ev of ['pointerup', 'pointercancel']) pad.addEventListener(ev, e => { if (e.pointerId === stickId) resetStick(); });
+  $('run').addEventListener('pointerdown', e => { e.preventDefault(); running = !running; $('run').classList.toggle('on', running); });
+  addEventListener('blur', resetStick);
+  addEventListener('orientationchange', () => setTimeout(resize, 250));
+  document.addEventListener('gesturestart', e => e.preventDefault());
 
   PLAN.views.forEach((view, i) => {
     const b = document.createElement('button');
@@ -421,14 +486,14 @@
   go(LAYOUT.rooms[0]);
 
   // index.html?view=A or ?view=top opens straight there (handy for sharing and checking).
-  const wanted = new URLSearchParams(location.search).get('view');
+  const wanted = params.get('view');
   if (wanted) {
     const view = PLAN.views.find(v => v.id === wanted) || LAYOUT.rooms.find(r => r.name === wanted);
     if (view) go(view);
     if (wanted === 'top') setTop(true);
     $('help').hidden = true;
   }
-  if (new URLSearchParams(location.search).has('sizes')) setSizes(true);
+  if (params.has('sizes')) setSizes(true);
   window.walk = { me, step, keys, renderer };
   requestAnimationFrame(frame);
 })();
